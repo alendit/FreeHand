@@ -356,15 +356,15 @@ is off when the working directory is your home directory.
 
 ## Comparing context strategies
 
-The model's status line separates **last request context** (the provider's measurement, including cached input)
-from **estimated now** (through the latest reply, visible tool results and images). Each new measurement replaces
-that estimate. The cumulative input and output totals include summary calls; estimates never enter those totals.
+The model's status line shows one context size. `context ~128,450/272,000` estimates the current size through the
+latest reply, visible tool results and images. Each request's measured input (including cached tokens) replaces the
+previous estimate. Without an estimate, the last measured size appears without `~`. Estimates never enter billing.
 
 A compaction call measures the input it summarizes, not the context the model will resume with. For the first
 continuation, Freehand estimates the retained messages, instructions, tools and summary. For an encrypted checkpoint
 it uses output tokens attributable to that item, not the length of the ciphertext. If the checkpoint size is unknown,
 it says so. The first ordinary response after compaction provides the measured input for the compaction notice and
-the next status line, without an extra model call.
+the baseline for the next estimate, without an extra model call.
 
 `freehand compact [INSTRUCTIONS]` runs **inside a ChatGPT session's bash tool**. The summary request repeats the
 preceding request's input, instructions and tools, appending only the optional guidance verbatim as a developer
@@ -442,11 +442,21 @@ per command.
 
 ## Prices
 
-The cost shown to you and to the model comes from a built-in table of list prices
-(`PRICING` in [`runtime/agent.py`](../src/freehand/runtime/agent.py), with the date each block was read). Providers
-change prices; when the table is out of date, set `pricing_per_token` in a session's `config.json`. A model the table
-does not know shows no cost rather than a wrong one. With a ChatGPT sign-in the figure is what the tokens would cost
-at API prices, not what you are charged.
+The default prompt shows prices per million tokens for the selected model, including any long-context tier.
+Freehand uses `pricing_per_token` from the session's `config.json` first, then the built-in `PRICING` table in
+[`runtime/agent.py`](../src/freehand/runtime/agent.py), then cached model prices. With ChatGPT sign-in the figures
+are API equivalents, not subscription charges.
+
+The status line shows cumulative usage and cost by category, for example:
+
+```text
+input 100,000 ($0.80) | cached input 900,000 ($0.36) | output 12,000 ($0.48) | reasoning 8,000 ($0.32) | total $1.96
+```
+
+Input excludes cache reads and writes. Output excludes separately reported reasoning, which uses the output rate.
+Cache writes and reasoning appear when nonzero. Each call, including summaries and cache refreshes, contributes at
+its own model and tier prices. If only a total is known, Freehand omits the category amounts; if cost is unknown,
+it shows counts only.
 
 ## Steering a running response
 

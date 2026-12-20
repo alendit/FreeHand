@@ -97,8 +97,8 @@ def test_chatgpt_compact_command_after_complete_exchange(tmp_path, encrypted):
         # The unprocessed sibling exchange contributes to the resumed context, not the summary cost.
         estimate = c.estimate_input(a, a.items[:2] + a.items[3:5]) + 30
         assert event["estimated_tokens_after"] == estimate
-        assert f"estimated context {estimate:,} tokens" in c.text(resume["content"])
-        assert "last request context 1,002 tokens | estimated now 1,052 tokens" in a.status_line()
+        assert f"context ~{estimate:,}" in c.text(resume["content"])
+        assert "context ~1,052" in a.status_line()
         assert event["retained_users"] == 2 and event["retained_calls"] == 0
         assert guidance not in str(resumed) and "Checking the build" not in str(resumed)
         assert transcript(a.h)[2] == item and not list(a.out_dir.glob("compaction-*.json"))
@@ -149,7 +149,8 @@ def test_native_repeated_compaction_reuses_frame_and_preserves_only_one_checkpoi
     result, note = [trace.blobs[h] for h in trace.edits[1]["removed"][-2:]]
     estimate = 1002 + 50 + c.estimate([result])
     status = c.text(note["content"])
-    assert f"last request context 1,002 tokens | estimated now {estimate:,} tokens" in status
+    assert f"context ~{estimate:,}" in status
+    assert "input 303 (" in status and "cached input 2,700 (" in status and "reasoning 60 (" in status
     assert final["input"][:-1] == [*users, user("new goal"), second]
     assert a.meta["tool_calls"] == 2 and "keep tests" not in str(final)
 
@@ -347,7 +348,7 @@ def test_chatgpt_view_image_appends_after_tool_result(tmp_path):
     assert reasoning["encrypted_content"] == "enc0" and tool["call_id"] == result["call_id"]
     assert image["content"][0]["image_url"].startswith("data:image/png;base64,")
     estimate = 1050 + c.estimate([result, image])
-    assert f"estimated now {estimate:,} tokens" in c.text(second["input"][-1]["content"])
+    assert f"context ~{estimate:,}" in c.text(second["input"][-1]["content"])
     assert not a.meta["transcript_edits"]
     trace = calltrace.Reader(a.trace.dir)
     viewed = next(n for n in trace.notes if n["kind"] == "image_append")
@@ -800,8 +801,8 @@ def test_headless_events_and_main_request_baseline_follow_compaction(tmp_path):
         compacted = events[kinds.index("compaction")]
         assert compacted["tokens_after"] == 1001 and "archive" not in compacted
         estimate = compacted["estimated_tokens_after"]
-        assert f"estimated context {estimate:,} tokens" in c.text(starts[0][-1]["content"])
-        assert "last request context 1,001 tokens" in a.status_line()
+        assert f"context ~{estimate:,}" in c.text(starts[0][-1]["content"])
+        assert "context ~1,051" in a.status_line()
         assert len(starts) == 1 and c.text(starts[0][0]["content"]).startswith(c.PREFIX)
         assert "checkpoint" not in str([e for e in events if e["type"] in ("text", "reasoning")])
     finally:

@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import io
+import json
 
 import pytest
 from rich.console import Console
 
-from fakes import load_runtime
+from fakes import FakeResponses, call, developer_texts, load_runtime, make_session, say
 from freehand import ui
 
 
@@ -49,6 +50,84 @@ def test_a_flat_price_without_cache_write_bills_writes_as_plain_input(tmp_path):
     flat = {"input": 1e-5, "cached_input": 1e-6, "output": 5e-5}
     m = charge(tmp_path, "gpt-6-astra", usage(10_000, cached=6_000, written=3_000, out=100), pricing=flat)
     assert m["cost_usd"] == pytest.approx(4_000 * 1e-5 + 6_000 * 1e-6 + 100 * 5e-5)
+
+
+def test_model_sees_rates_then_disjoint_subcent_costs_on_the_next_request(tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="true")], [say("done")]])
+    try:
+        h = make_session(tmp_path, srv.url, model="gpt-6.3-astra", pricing_per_token=None, auth="chatgpt")
+        a = load_runtime(h).Agent(h)
+        a.credentials = lambda force_refresh=False: (None, "chatgpt")
+        assert a.run() == 0
+    finally:
+        srv.close()
+    initial, next_call = srv.requests
+    prompt = initial["instructions"]
+    assert next_call["instructions"] == prompt and "{api_rates}" not in prompt
+    assert "Minimize total API cost without compromising the quality" in prompt
+    assert "input $8, cached input $0.40, cache write $10, output $40, reasoning $40" in prompt
+    assert "Above 272,000 input tokens" in prompt and "output $60, reasoning $60" in prompt
+    status = developer_texts(next_call["input"])[-1]
+    assert ("input 100 ($0.0008) | cached input 900 ($0.00036) | output 30 ($0.0012) | "
+            "reasoning 20 ($0.0008) | total $0.00316") in status
+    assert "cache write" not in status
+
+
+def test_model_switch_and_resume_preserve_earlier_category_prices(tmp_path):
+    srv = FakeResponses([[say("done")]])
+    try:
+        h = make_session(tmp_path, srv.url, model="gpt-6.3-astra", pricing_per_token=None)
+        mod = load_runtime(h)
+        a = mod.Agent(h)
+        a.start()
+        for _ in range(8):
+            a.account({"usage": {**usage(125_000, cached=112_500, out=2500),
+                                 "output_tokens_details": {"reasoning_tokens": 1000}}})
+        assert ("input 100,000 ($0.80) | cached input 900,000 ($0.36) | output 12,000 ($0.48) | "
+                "reasoning 8,000 ($0.32) | total $1.96") in a.status_line()
+        a.account({"usage": usage(300_000, cached=200_000, written=10_000, out=1000)})
+        a.save_meta()
+        b = mod.Agent(h)
+        assert b.start()
+        b.cfg["model"] = "gpt-6.2-sol"
+        assert b.submit("continue") == ("replied", "done")
+        assert "input $2, cached input $0.10" in srv.requests[0]["instructions"]
+        assert ("input 190,100 ($2.24) | cached input 1,100,900 ($0.52) | cache write 10,000 ($0.20) | "
+                "output 13,030 ($0.54) | reasoning 8,020 ($0.32) | total $3.82") in b.status_line()
+    finally:
+        srv.close()
+
+
+def test_custom_rates_and_cache_keepalive_use_the_same_accounting(tmp_path):
+    pricing = {"input": 3e-6, "cached_input": 0.125e-6, "output": 9e-6}
+    h = make_session(tmp_path, "http://127.0.0.1:1", model="gpt-6.3-astra", pricing_per_token=pricing)
+    a = load_runtime(h).Agent(h)
+    a.start()
+    assert "input $3, cached input $0.125, output $9, reasoning $9" in a.prompt
+    assert "272,000" not in a.prompt
+    a.account({"usage": usage(110_000, cached=100_000, written=10_000)}, keepalive=True)
+    assert a.meta["token_costs_usd"]["cached_input"] == pytest.approx(0.0125)
+    assert "cache write 10,000 ($0.03)" in a.status_line() and "reasoning" not in a.status_line()
+
+
+def test_unknown_prices_and_provider_only_totals_do_not_invent_a_breakdown(tmp_path):
+    h = make_session(tmp_path, "http://127.0.0.1:1", pricing_per_token=None)
+    a = load_runtime(h).Agent(h)
+    a.start()
+    assert "prices are unknown" in a.prompt and "$" not in a.prompt
+    a.account({"usage": {**usage(100, cached=25, out=10), "cost_usd": 0.41}})
+    assert "input 75 | cached input 25 | output 10 | total $0.41" in a.status_line()
+    a.account({"usage": usage(50)})
+    assert "$" not in a.status_line()
+
+
+def test_old_metadata_does_not_reprice_previous_work(tmp_path):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    a = load_runtime(h).Agent(h)
+    (a.state_dir / "meta.json").write_text(json.dumps({"input_tokens": 10000, "cost_usd": 0.45}))
+    a.start()
+    a.account({"usage": usage(1000)})
+    assert "input 11,000 | cached input 0 | output 0 | total $0.46" in a.status_line()
 
 
 def summary_events(text):

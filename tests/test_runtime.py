@@ -65,7 +65,7 @@ def test_loop_runs_bash_then_finishes_and_carries_reasoning(tmp_path):
     out = next(i for i in items if i.get("type") == "function_call_output")
     assert "hello" in out["output"] and "[exit 0" in out["output"]
     status = [t for t in developer_texts(items) if "[harness] turn 1" in t]
-    assert status and "context 1,000 tokens" in status[0] and "$0.0" in status[0]
+    assert status and "context ~1," in status[0] and "$0.0" in status[0]
     req2 = srv.requests[1]
     assert any(i.get("type") == "reasoning" and i.get("encrypted_content") == "enc0" for i in req2["input"])
     assert not [i for i in req2["input"] if "id" in i]                       # output items go back without their IDs

@@ -13,7 +13,7 @@ from test_runtime import serve
 
 
 @pytest.mark.parametrize("keep_reasoning, retained", [(True, 50), (False, 30)])
-def test_model_sees_measured_input_and_estimate_through_visible_tool_results(tmp_path, keep_reasoning, retained):
+def test_model_sees_context_through_visible_tool_results_and_separate_billed_counts(tmp_path, keep_reasoning, retained):
     srv = FakeResponses([[call("bash", 1, command="printf '%12000s' x"), call("bash", 2, command="echo hi")],
                          [say("ok")]])
     try:
@@ -28,10 +28,11 @@ def test_model_sees_measured_input_and_estimate_through_visible_tool_results(tmp
     assert len(results) == 2 and "chars truncated" in results[0]["output"]
     estimate = 1000 + retained + compaction.estimate(results)
     status = next(t for t in developer_texts(sent) if "[harness] turn 1" in t)
-    assert f"last request context 1,000 / 500,000 tokens | estimated now {estimate:,} tokens" in status
-    assert "total in 1,000 (cached 900) out 50" in status
+    assert f"context ~{estimate:,}/500,000 | input 100 (" in status
+    assert "cached input 900 (" in status and "output 30 (" in status and "reasoning 20 (" in status
+    assert "total in" not in status and "last request" not in status
     assert agent.meta["input_tokens"] == 2001 and agent.meta["last_context_tokens"] == 1001
-    assert f"estimated now {1001 + retained:,} tokens" in agent.status_line()
+    assert f"context ~{1001 + retained:,}/500,000" in agent.status_line()
 
 
 def test_mid_turn_edit_estimates_the_new_prefix_plus_this_exchange(tmp_path):
@@ -54,10 +55,11 @@ def test_mid_turn_edit_estimates_the_new_prefix_plus_this_exchange(tmp_path):
     assert agent.submit("long" * 12000) == ("replied", "ok")
     notes = developer_texts(agent.items)
     status = next(t for t in notes if "[harness] turn 1" in t)
-    assert "last request context 12,000 tokens" in status
-    estimate = int(status.split("estimated now ")[1].split()[0].replace(",", ""))
+    assert "input 12,000" in status
+    estimate = int(status.split("context ~")[1].split()[0].replace(",", ""))
     assert 1200 < estimate < 1500
-    assert "last request context 1,800 tokens" in agent.status_line()
+    assert agent.meta["last_context_tokens"] == 1800 and 1800 < agent.context_est < 1900
+    assert f"context ~{agent.context_est:,}" in agent.status_line()
 
 
 def test_missing_usage_is_not_reported_as_a_measured_zero(tmp_path):
@@ -66,7 +68,7 @@ def test_missing_usage_is_not_reported_as_a_measured_zero(tmp_path):
     agent.start()
     agent.call_model = lambda: {"output": [say("ok")], "status": "completed"}
     assert agent.submit("hello") == ("replied", "ok")
-    assert "estimated context" in agent.status_line() and "last request" not in agent.status_line()
+    assert "context ~" in agent.status_line() and "last request" not in agent.status_line()
     assert agent.meta["last_context_tokens"] == agent.meta["input_tokens"] == 0
 
 
@@ -78,7 +80,7 @@ def test_benchmark_sessions_report_context_without_a_window(tmp_path):
     finally:
         srv.close()
     status = [t for t in developer_texts(transcript(h)) if "[harness] turn 1" in t][0]
-    assert "context 1,000 tokens |" in status
+    assert "context ~1," in status and "/" not in status
 
 
 def test_new_sessions_take_the_window_from_the_cache_then_the_table(tmp_path, monkeypatch):

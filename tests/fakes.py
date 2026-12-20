@@ -144,8 +144,11 @@ def run_runner(h: Path, timeout=120) -> subprocess.CompletedProcess:
 
 
 def expected_prompt(h: Path, image_part: str = "an input_image part") -> str:
-    from freehand.runtime.agent import FILE_CONTEXT, FILE_VIEW
+    from freehand.runtime.agent import FILE_CONTEXT, FILE_VIEW, PRICING, price_guide
+    cfg = json.loads((h / "config.json").read_text())
+    prices = cfg.get("pricing_per_token") or PRICING.get(cfg["model"], {})
     return (PROMPT.read_text().replace("{context_management}", FILE_CONTEXT).replace("{view_image}", FILE_VIEW)
+            .replace("{api_rates}", price_guide(prices))
             .replace("{transcript_path}", str(h / "transcript.json")).replace("{image_part}", image_part))
 
 

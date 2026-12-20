@@ -182,6 +182,47 @@ def cached_pricing(model: str) -> dict[str, Any] | None:
     return None
 
 
+def _token_counts(inp: int, cached: int, written: int, out: int, reasoning: int) -> dict[str, int]:
+    # Providers include cache reads and writes in input, and reasoning in output.
+    return {"input": max(0, inp - cached - written), "cached_input": cached, "cache_write": written,
+            "output": out - reasoning, "reasoning": reasoning}
+
+
+def _token_rates(rate: dict[str, Any]) -> dict[str, float]:
+    inp, out = float(rate.get("input", 0)), float(rate.get("output", 0))
+    return {"input": inp, "cached_input": float(rate.get("cached_input", 0)),
+            "cache_write": float(rate.get("cache_write", inp)), "output": out, "reasoning": out}
+
+
+def _dollars(amount: float) -> str:
+    if 0 < amount < 0.01:
+        return f"${amount:.8f}".rstrip("0").rstrip(".")
+    return f"${amount:.2f}"
+
+
+def price_guide(pricing: dict[str, Any]) -> str:
+    if not pricing:
+        return "API token prices are unknown."
+
+    def describe(rate: dict[str, Any]) -> str:
+        parts = []
+        for key, unit in _token_rates(rate).items():
+            if key not in rate and key != "reasoning":
+                continue
+            price = unit * 1e6
+            value = f"{price:.2f}" if price != int(price) and price == round(price, 2) else f"{price:g}"
+            parts.append(f"{key.replace('_', ' ')} ${value}")
+        return ", ".join(parts)
+
+    # Both tiers belong in the static prefix: crossing the threshold must not invalidate the cache.
+    guide = f"Prices per million tokens: {describe(pricing)}."
+    if pricing.get("long"):
+        limit = int(pricing.get("long_above") or LONG_CONTEXT_ABOVE)
+        guide += (f"\nAbove {limit:,} input tokens (including cached), rates for the entire request: "
+                  f"{describe(pricing['long'])}.")
+    return guide
+
+
 def base_model(model: Any) -> str:
     """The model's own name without a gateway or provider prefix, for the built-in tables: gw-gpt-6-astra ->
     gpt-6-astra, deepseek/deepseek-reasoner -> deepseek-reasoner, my-gateway-claude-opus-5-5 -> claude-opus-5-5."""
@@ -737,6 +778,7 @@ class Agent:
             d.mkdir(parents=True, exist_ok=True)
         self.cfg: dict[str, Any] = dict(DEFAULT_CONFIG)
         self.prompt: str = ""
+        self._prompt_template = ""
         self.items: list[dict[str, Any]] = []
         self.transcript_sha: str = ""
         self.saved_len: int = 0             # number of items in the transcript.json we last wrote
@@ -748,7 +790,7 @@ class Agent:
         self.meta: dict[str, Any] = {
             "turn": 0, "t0": now(), "status": "running", "finish_summary": None, "model_calls": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
-            "cost_usd": 0.0,
+            "cost_usd": 0.0, "token_costs_usd": {},
             "last_context_tokens": 0, "model_latency_s": 0.0, "throttle_waits": 0, "throttle_wait_s": 0.0,
             "tool_calls": 0, "bash_calls": 0, "patches": 0, "images": 0,
             "restarts": 0, "crashes": 0, "transcript_edits": 0, "config_reloads": 0, "prompt_reloads": 0,
@@ -969,11 +1011,17 @@ class Agent:
                        "Keep the Bash calls and exact results you still need. "
                        "Use IDs and inclusive ranges: `--keep 1,5,12-16,21`.")
             view = f"run `{cmd} view-image PATH`"
-        self.prompt = (prompt.replace("{context_management}", context).replace("{view_image}", view)
-                       .replace("{transcript_path}", str(self.h / "transcript.json"))
-                       .replace("{image_part}", self.provider.image_part))
+        self._prompt_template = (prompt.replace("{context_management}", context).replace("{view_image}", view)
+                                 .replace("{transcript_path}", str(self.h / "transcript.json"))
+                                 .replace("{image_part}", self.provider.image_part))
         if self.cfg.get("progress_updates") is True:
-            self.prompt += _progress.PROMPT
+            self._prompt_template += _progress.PROMPT
+        self._apply_prompt_rates()
+
+    def _apply_prompt_rates(self) -> None:
+        self.prompt = self._prompt_template
+        if "{api_rates}" in self.prompt:
+            self.prompt = self.prompt.replace("{api_rates}", price_guide(self._rates(0)))
 
     def switch_api(self, model: str, provider: str, **settings: Any) -> None:
         """Interactive, between turns: move the session to another API (a /model pick of a model that another API
@@ -1159,6 +1207,9 @@ class Agent:
         if not isinstance(meta, dict):
             meta = {}
         self.meta.update(meta)
+        # Old totals may span several models and price tiers. Never reprice them using the current rates.
+        if "token_costs_usd" not in meta and (self.meta["input_tokens"] or self.meta["output_tokens"]):
+            self.meta["token_costs_usd"] = None
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
         p = self.h / "transcript.json"
         if not p.exists():
@@ -1466,23 +1517,27 @@ class Agent:
         cached = int(((u.get("input_tokens_details") or {}).get("cached_tokens")) or 0)
         written = int(((u.get("input_tokens_details") or {}).get("cache_write_tokens")) or 0)
         out = int(u.get("output_tokens") or 0)
-        reasoning = int(((u.get("output_tokens_details") or {}).get("reasoning_tokens")) or 0)
+        reasoning = min(out, max(0, int((u.get("output_tokens_details") or {}).get("reasoning_tokens") or 0)))
         priced = str(self.cfg.get("model"))
         rate = self._rates(inp)
         m = self.meta
         reported_cost = u.get("cost_usd")
         if rate:
-            plain = max(inp - cached - written, 0)          # input tokens neither read from nor written to the cache
-            cost = (plain * float(rate.get("input", 0)) + cached * float(rate.get("cached_input", 0))
-                    + written * float(rate.get("cache_write", rate.get("input", 0))) + out * float(rate.get("output", 0)))
+            counts = _token_counts(inp, cached, written, out, reasoning)
+            charges = {key: counts[key] * price for key, price in _token_rates(rate).items()}
+            cost = sum(charges.values())
             has_cost = True
-        elif isinstance(reported_cost, (int, float)):
-            cost = float(reported_cost)
-            has_cost = True
+            totals = m["token_costs_usd"]
+            if totals is not None:
+                for key, amount in charges.items():
+                    totals[key] = totals.get(key, 0.0) + amount
         else:
-            cost = 0.0
-            has_cost = False
-            m["cost_known"] = False
+            # A provider-reported total is not a breakdown by token type.
+            m["token_costs_usd"] = None
+            has_cost = isinstance(reported_cost, (int, float))
+            cost = float(reported_cost) if has_cost else 0.0
+            if not has_cost:
+                m["cost_known"] = False
         m["input_tokens"] += inp
         m["cached_tokens"] += cached
         m["cache_write_tokens"] = m.get("cache_write_tokens", 0) + written
@@ -1910,24 +1965,29 @@ class Agent:
 
     def _context_report(self, estimate: int | None, measured: int | None = None) -> str:
         limit = self.cfg.get("context_window")
-        window = f" / {int(limit):,}" if limit else ""
-        if measured:
-            report = f"last request context {measured:,}{window} tokens"
-            if estimate is not None:
-                report += f" | estimated now {estimate:,} tokens"
-            return report
+        window = f"/{int(limit):,}" if limit else ""
         if estimate is not None:
-            return f"estimated context {estimate:,}{window} tokens"
+            return f"context ~{estimate:,}{window}"
+        if measured:
+            return f"context {measured:,}{window}"
         return "context not yet measured" + (f", window {int(limit):,} tokens" if limit else "")
 
     def status_line(self) -> str:
         m = self.meta
-        cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
         measured = None if m.get("pending_compaction") else m["last_context_tokens"]
-        context = self._context_report(self.context_est, measured)
-        return (f"[harness] turn {m['turn']} | {context} | total in {m['input_tokens']:,} "
-                f"(cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
-                f"{(now() - m['t0']) / 60:.1f} min elapsed")
+        fields = [f"[harness] turn {m['turn']}", self._context_report(self.context_est, measured)]
+        counts = _token_counts(m["input_tokens"], m["cached_tokens"], m["cache_write_tokens"],
+                               m["output_tokens"], m["reasoning_tokens"])
+        costs = m["token_costs_usd"] if m["cost_known"] else None
+        for key, count in counts.items():
+            if not count and key in ("cache_write", "reasoning"):
+                continue
+            price = f" ({_dollars(costs[key])})" if costs and key in costs else ""
+            fields.append(f"{key.replace('_', ' ')} {count:,}{price}")
+        if m["cost_known"]:
+            fields.append(f"total {_dollars(m['cost_usd'])}")
+        fields.append(f"{(now() - m['t0']) / 60:.1f} min")
+        return " | ".join(fields)
 
     def finish(self, status: str, summary: str) -> None:
         self.meta["status"] = status
@@ -2055,6 +2115,9 @@ class Agent:
     def _run_turn(self, interactive: bool) -> tuple[str, str]:
         # A session can move between an interactive interface and a headless script.
         self._interactive = interactive
+        # Session overrides and same-provider model changes take effect between user turns.
+        if "{api_rates}" in self._prompt_template:
+            self._apply_prompt_rates()
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0

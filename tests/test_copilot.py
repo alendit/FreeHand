@@ -625,7 +625,8 @@ def test_active_window_reaches_the_model_and_survives_resume(tmp_path, monkeypat
     second = Agent(h)
     assert second.start() and second.cfg["context_window"] == expected
     assert second.submit("next")[0] == "replied"
-    assert any(f"context 171,329 / {expected:,} tokens" in item.get("content", "") for item in seen[1])
+    assert first.meta["last_context_tokens"] == 171329
+    assert any(f"context ~{first.context_est:,}/{expected:,}" in item.get("content", "") for item in seen[1])
     assert second.cfg["context_window"] == expected
     assert (h / "config.json").read_bytes() == initial
     (h / "config.json").write_text(json.dumps({**json.loads(initial), "model": "another", "context_window": 500000}))
@@ -660,7 +661,8 @@ def test_window_tracks_imported_history_instead_of_disposable_summary(tmp_path, 
     h = make_session(tmp_path, providers.Copilot.api_base, provider="copilot", model="test", context_window=1048576)
     agent = Agent(h)
     assert agent.run() == 0
-    assert "context 198,000 / 200,000 tokens" in agent.status_line()
+    assert agent.meta["last_context_tokens"] == 198000
+    assert f"context ~{agent.context_est:,}/200,000" in agent.status_line()
     assert agent.meta["input_tokens"] == 6230
 
 
@@ -710,5 +712,5 @@ def test_copilot_status_includes_new_tool_output_without_billing_it(tmp_path, mo
     agent = Agent(h)
     assert agent.run() == 0
     status = seen[1][-1]["content"]
-    assert "last request context 150,000 / 200,000 tokens | estimated now 151," in status
+    assert "context ~151," in status and "/200,000" in status
     assert agent.meta["last_context_tokens"] == 150000 and agent.meta["input_tokens"] == 60
