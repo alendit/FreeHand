@@ -97,12 +97,13 @@ def _per_million(inp: float, cached: float, write: float, out: float) -> dict[st
     return {"input": inp / 1e6, "cached_input": cached / 1e6, "cache_write": write / 1e6, "output": out / 1e6}
 
 
-# USD per token, the prices the model sees in its status line; unknown models show no cost rather than a wrong one.
-# Official standard rates (developers.openai.com/api/docs/pricing, read 2026-10-11): input, cached input, cache write,
-# output. A request with more than LONG_CONTEXT_ABOVE input tokens is billed entirely at its "long" rates.
+# USD per token for the cumulative cost in the model's status line; omit the cost when prices are unknown.
+# Official standard rates (developers.openai.com/api/docs/pricing, read 2026-10-11; GPT-6.3 Astra 2026-12-20):
+# input, cached input, cache write, output. Above LONG_CONTEXT_ABOVE input tokens the whole request uses "long" rates.
 # Prices change: pricing_per_token in a session's config.json overrides this table.
 LONG_CONTEXT_ABOVE = 272_000
 PRICING: dict[str, dict[str, Any]] = {
+    "gpt-6.3-astra": {**_per_million(8, 0.40, 10, 40), "long": _per_million(16, 0.80, 20, 60)},
     "gpt-6.2-astra": {**_per_million(8, 0.40, 10, 40), "long": _per_million(16, 0.80, 20, 60)},
     "gpt-6.2-sol": {**_per_million(2, 0.10, 2.50, 10), "long": _per_million(4, 0.20, 5, 15)},
     "gpt-6.1-sol": {**_per_million(2, 0.10, 2.50, 10), "long": _per_million(4, 0.20, 5, 15)},

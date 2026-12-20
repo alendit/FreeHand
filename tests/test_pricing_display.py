@@ -30,6 +30,15 @@ def test_gpt_6_1_sol_bills_reads_writes_and_plain_input_separately(tmp_path):
     assert m["cache_write_tokens"] == 15_000
 
 
+@pytest.mark.parametrize("inp, expected", [
+    (272_000, 62_000 * 8e-6 + 200_000 * 0.40e-6 + 10_000 * 10e-6 + 1_000 * 40e-6),
+    (272_001, 62_001 * 16e-6 + 200_000 * 0.80e-6 + 10_000 * 20e-6 + 1_000 * 60e-6),
+])
+def test_gpt_6_3_astra_counts_cached_input_toward_the_long_context_tier(tmp_path, inp, expected):
+    m = charge(tmp_path, "gpt-6.3-astra", usage(inp, cached=200_000, written=10_000, out=1_000))
+    assert m["cost_known"] is True and m["cost_usd"] == pytest.approx(expected)
+
+
 def test_requests_above_272k_input_use_the_long_context_rates(tmp_path):
     m = charge(tmp_path, "gpt-6-astra", usage(300_000, cached=200_000, out=1_000))
     assert m["cost_usd"] == pytest.approx(100_000 * 20e-6 + 200_000 * 2e-6 + 1_000 * 75e-6)
