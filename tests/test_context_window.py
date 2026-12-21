@@ -8,21 +8,69 @@ import pytest
 
 from fakes import FakeAuth, FakeResponses, call, developer_texts, say, load_runtime, make_session, send_json, transcript
 from freehand import session, ui
+from freehand.runtime import compaction
 from test_runtime import serve
 
 
-def test_the_model_sees_the_window_in_its_status_line(tmp_path):
-    srv = FakeResponses([[call("bash", 1, command="true")], [say("ok")]])
+@pytest.mark.parametrize("keep_reasoning, retained", [(True, 50), (False, 30)])
+def test_model_sees_measured_input_and_estimate_through_visible_tool_results(tmp_path, keep_reasoning, retained):
+    srv = FakeResponses([[call("bash", 1, command="printf '%12000s' x"), call("bash", 2, command="echo hi")],
+                         [say("ok")]])
     try:
-        h = make_session(tmp_path, srv.url, context_window=500000)
-        assert load_runtime(h).Agent(h).run() == 0
+        h = make_session(tmp_path, srv.url, context_window=500000, keep_reasoning_items=keep_reasoning,
+                         tool_output_max_chars=4000)
+        agent = load_runtime(h).Agent(h)
+        assert agent.run() == 0
     finally:
         srv.close()
-    status = [t for t in developer_texts(transcript(h)) if "[harness] turn 1" in t][0]
-    assert "context 1,000 / 500,000 tokens" in status
+    sent = srv.requests[1]["input"]
+    results = [item for item in sent if item.get("type") == "function_call_output"]
+    assert len(results) == 2 and "chars truncated" in results[0]["output"]
+    estimate = 1000 + retained + compaction.estimate(results)
+    status = next(t for t in developer_texts(sent) if "[harness] turn 1" in t)
+    assert f"last request context 1,000 / 500,000 tokens | estimated now {estimate:,} tokens" in status
+    assert "total in 1,000 (cached 900) out 50" in status
+    assert agent.meta["input_tokens"] == 2001 and agent.meta["last_context_tokens"] == 1001
+    assert f"estimated now {1001 + retained:,} tokens" in agent.status_line()
 
 
-def test_benchmark_sessions_without_a_window_keep_the_old_status_line(tmp_path):
+def test_mid_turn_edit_estimates_the_new_prefix_plus_this_exchange(tmp_path):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    edited = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "short"}]}]
+
+    def shorten(args, k):
+        (h / "transcript.json").write_text(json.dumps({"items": edited}))
+        return "x" * 4000
+
+    def respond():
+        if agent.meta["turn"] == 1:
+            return {"status": "completed", "output": [call("bash", 1, command="true")],
+                    "usage": {"input_tokens": 12000, "output_tokens": 200}}
+        return {"status": "completed", "output": [say("ok")], "usage": {"input_tokens": 1800}}
+
+    agent.tool_bash, agent.call_model = shorten, respond
+    assert agent.submit("long" * 12000) == ("replied", "ok")
+    notes = developer_texts(agent.items)
+    status = next(t for t in notes if "[harness] turn 1" in t)
+    assert "last request context 12,000 tokens" in status
+    estimate = int(status.split("estimated now ")[1].split()[0].replace(",", ""))
+    assert 1200 < estimate < 1500
+    assert "last request context 1,800 tokens" in agent.status_line()
+
+
+def test_missing_usage_is_not_reported_as_a_measured_zero(tmp_path):
+    h = make_session(tmp_path, "http://127.0.0.1:1", context_window=500000)
+    agent = load_runtime(h).Agent(h)
+    agent.start()
+    agent.call_model = lambda: {"output": [say("ok")], "status": "completed"}
+    assert agent.submit("hello") == ("replied", "ok")
+    assert "estimated context" in agent.status_line() and "last request" not in agent.status_line()
+    assert agent.meta["last_context_tokens"] == agent.meta["input_tokens"] == 0
+
+
+def test_benchmark_sessions_report_context_without_a_window(tmp_path):
     srv = FakeResponses([[call("bash", 1, command="true")], [say("ok")]])
     try:
         h = make_session(tmp_path, srv.url)

@@ -298,12 +298,14 @@ With `--json`, stdout carries one JSON object per line instead:
 | `tool_start` | `name`, `args` | before a tool runs |
 | `tool_end` | `name`, `result` | after it |
 | `context_edit` | counts before and after, `when` | the model (or you) edited the transcript |
-| `compaction_start`, `compaction`, `compaction_failed` | token estimates, archive path or error | optional auto-compaction |
+| `compaction_start`, `compaction`, `compaction_failed` | method, token counts or error | context compaction |
 | `retry` | `reason`, `status`, `wait_s`, `attempt` | a failed model call is tried again (its streamed text is sent again) |
 | `result` | `status`, `summary`, `session`, `model`, `usage` | last |
 
-`schema` is 1. It goes up when an event changes its meaning or loses a field; new events and new fields do not
-change it, so ignore what you do not know.
+`schema` is 2. It goes up when an event changes its meaning or loses a field; new events and new fields do not
+change it, so ignore what you do not know. In schema 2 `compaction` no longer includes `archive`. It arrives after
+the next successful conversation request, with `previous_input_tokens` and `tokens_after` from reported usage
+(null if unavailable).
 
 ## Trust and permissions
 
@@ -347,9 +349,84 @@ is off when the working directory is your home directory.
 | `~/.freehand/config.json` | your settings: every key is in [config.md](config.md) |
 | `~/.freehand/AGENTS.md` | your own instructions for every session |
 | `~/.freehand/skills/` | your skills |
-| `~/.freehand/sessions/` | one directory per session: transcript, journal, call trace, its list of snapshots |
+| `~/.freehand/sessions/` | one directory per session: transcript, journal, list of snapshots |
+| `~/.freehand/trace/` | private request and response traces, by session ID |
 | `~/.freehand/snapshots/` | one repository per folder worked in, holding the snapshots of all its sessions |
 | `~/.freehand/models.json` | cached model list and context windows |
+
+## Comparing context strategies
+
+The model's status line separates **last request context** (the provider's measurement, including cached input)
+from **estimated now** (through the latest reply, visible tool results and images). Each new measurement replaces
+that estimate. The cumulative input and output totals include summary calls; estimates never enter those totals.
+
+A compaction call measures the input it summarizes, not the context the model will resume with. For the first
+continuation, Freehand estimates the retained messages, instructions, tools and summary. For an encrypted checkpoint
+it uses output tokens attributable to that item, not the length of the ciphertext. If the checkpoint size is unknown,
+it says so. The first ordinary response after compaction provides the measured input for the compaction notice and
+the next status line, without an extra model call.
+
+`freehand compact [INSTRUCTIONS]` runs **inside a ChatGPT session's bash tool**. The summary request repeats the
+preceding request's input, instructions and tools, appending only the optional guidance verbatim as a developer
+message and the Responses compaction trigger. The exchange requesting compaction stays in the journal, not the
+summary request. An edit to the transcript during that exchange takes precedence over compaction.
+
+Only the encrypted checkpoint is installed from the result.
+As in [Codex v2](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/core/src/compact_remote_v2.rs),
+the user's messages, including attached images, stay in front of the checkpoint. Freehand keeps whole messages,
+newest first up to an estimated 64,000 tokens or a quarter of the context window, whichever is smaller, and restores
+source order. Other tool calls from the same turn and their results, newly viewed images and new user input follow
+the checkpoint. `freehand view-image PATH` appends an image without editing history; tool-requested images are not
+retained as user input in later compactions.
+
+To keep exact working material, the model can select earlier Bash exchanges, for example:
+
+```bash
+freehand compact 'Keep the failure diagnosis and next steps.' --keep 1,5,12-16,21
+```
+
+Each Bash result in a ChatGPT session ends with its session-wide ID, e.g. `[bash 37]`. `--keep` accepts comma-separated
+IDs and inclusive ranges. The example keeps calls 1, 5, 12 through 16 and 21 with the results as originally shown,
+not the full output files. Repeated flags and `--keep TURN:CALL` still work. Overlapping selections keep each exchange
+once, in its original role and order. Retained exchanges keep their IDs across compactions.
+They apply to this compaction only. The journal supplies addresses, not text: only complete exchanges still in the
+active context can be selected. Unknown addresses (including calls recorded before this feature) or selections that
+don't fit the remaining retention budget after user input fail before a summary is requested. With no `--keep`,
+no tool exchanges from the summarized input are carried over verbatim.
+
+Run `freehand trace ID --compactions` to inspect a session without printing its messages or tool output.
+The report includes summary attempts and elapsed time (including retries), billed tokens, and the measured context
+before and after each accepted change. For native summaries it compares the last attempt's request settings and
+input prefix with the preceding ordinary request. An intact recorded prefix does **not** guarantee a provider cache
+hit. Provider-reported reasoning removals are counted by distinct ID, including any `prefix_mismatch` removals.
+
+`+5` and `+10` are five and ten ordinary requests after the first continuation. Each shows measured input and
+cumulative uncached input from the continuation through that request, counting every billed segment. Sampling stops
+if the input stops growing by appending items. Repeated tool text is the fraction of new tool-output characters on
+lines that also appeared in discarded results. The comparison uses exact lines of at least 20 characters, excluding
+exit and timeout markers. `n/a` means there was no qualifying output. This estimates rereading, not avoidable cost:
+new user input, intentional verification and further work can all affect the measurements.
+
+Use `sessions/<id>/log/journal.jsonl` and `trace/<id>/requests.jsonl` under the Freehand home for analysis:
+
+- `context_strategy` labels the guidance in use (`file_edit`, `native_compaction` or `custom`), even if the agent
+  never changes context. Don't infer it from the provider: a resumed session may still have the old instructions.
+- `method` records the actual change: `transcript_edit`, `image_edit`, `append_image`, `native_compaction` or
+  `rolling_summary`. For file edits, `when` distinguishes mid-turn edits from edits between turns. For summaries,
+  `reason` distinguishes manual, threshold, fallback and overflow; `guided` marks custom native instructions.
+- Join `compaction_start`, summary calls (`purpose: compaction`) and `compaction`, `compaction_failed` or
+  `compaction_cancelled` by `change_id`. Count **all** summary calls, including split summaries and failed attempts.
+  A `transcript_revert` lists the rejected `changes`. The trace retains the exact request, including guidance.
+- Compare `previous_input_tokens` at the change with `input_tokens` on the next ordinary `model_call` listing its
+  ID in `after_changes`. This is a measured transition, not pure savings: new results and follow-ups may be included.
+  Don't sum overlapping transitions or treat local estimates of encrypted summaries as measured token counts.
+- `request_id` joins journal usage to trace attempts and outcomes. Include retries in timing; WebSocket steering
+  can produce multiple billed segments for one request. Compare cached and uncached input, output, reasoning,
+  latency and `cost_usd` (null means unknown). Trace responses distinguish absent `input_transformations` from `[]`;
+  `new_reasoning_removals` and `repeat_reasoning_removals` count distinct IDs first or previously reported removed
+  in this trace. A missing report isn't evidence of retention. Older sessions may lack these fields.
+- `turn_result` records status and elapsed seconds per run, excluding time between user messages. A reply is not a
+  correctness check: compare matched tasks with the same model, effort and budget, and score results independently.
 
 ## Long commands and the prompt cache
 
@@ -396,10 +473,10 @@ only that attachment. Keep `image-blobs/` with the transcript when moving a sess
 
 ### Optional fixed-threshold context compaction
 
-By default, the model decides what to keep by editing its own transcript. To enable automatic rolling summaries,
+By default, the model manages its context. To enable automatic rolling summaries,
 open **Settings → Context** in the browser or desktop app: turn on **Summarize automatically**, set where it
 starts (a token threshold), and choose how much recent context to keep. Save for new conversations, or for the current conversation and
 new defaults. A running turn finishes before the setting changes. Turning it off restores model-managed behavior
 for future requests; existing summaries remain. While it is off, a last-resort fallback still summarizes once
 if the context would no longer fit the model's window. See [configuration](config.md#optional-context-compaction) for
-JSON settings, per-model overrides, archives, token estimates and the information that summaries may lose.
+JSON settings, per-model overrides, token estimates and the information that summaries may lose.

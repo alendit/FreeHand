@@ -92,7 +92,9 @@ class FakeResponses:
                     output = [say("script exhausted")]
                 else:
                     output = srv.script[k](body) if callable(srv.script[k]) else srv.script[k]
-                output = [{"type": "reasoning", "id": f"rs{k}", "summary": [], "encrypted_content": f"enc{k}"}] + list(output)
+                if (body.get("input") or [None])[-1] != {"type": "compaction_trigger"}:
+                    reasoning = {"type": "reasoning", "id": f"rs{k}", "summary": [], "encrypted_content": f"enc{k}"}
+                    output = [reasoning, *output]
                 resp = {"id": f"resp{k}", "status": "completed", "model": "fake", "output": output,
                         "usage": {"input_tokens": 1000 + k, "input_tokens_details": {"cached_tokens": 900},
                                   "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 20}}}
@@ -142,7 +144,9 @@ def run_runner(h: Path, timeout=120) -> subprocess.CompletedProcess:
 
 
 def expected_prompt(h: Path, image_part: str = "an input_image part") -> str:
-    return PROMPT.read_text().replace("{transcript_path}", str(h / "transcript.json")).replace("{image_part}", image_part)
+    from freehand.runtime.agent import FILE_CONTEXT, FILE_VIEW
+    return (PROMPT.read_text().replace("{context_management}", FILE_CONTEXT).replace("{view_image}", FILE_VIEW)
+            .replace("{transcript_path}", str(h / "transcript.json")).replace("{image_part}", image_part))
 
 
 def transcript(h: Path):

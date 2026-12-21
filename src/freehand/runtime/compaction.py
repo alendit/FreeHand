@@ -1,4 +1,4 @@
-"""Opt-in, provider-neutral rolling summaries. Native recent messages stay intact.
+"""Provider-neutral rolling summaries and explicit ChatGPT compaction.
 
 Adapted from pi-mono (https://github.com/badlogic/pi-mono, MIT License, Copyright (c) 2026 Earendil Inc.):
 packages/coding-agent/src/core/compaction/compaction.ts and utils.ts, packages/coding-agent/src/core/messages.ts and
@@ -137,6 +137,10 @@ def usage_checkpoint(agent: Any) -> dict[str, Any]:
             "request": fingerprint([agent.cfg.get("model"), agent.provider.name, agent.prompt, agent.tools])}
 
 
+def estimate_input(agent: Any, items: list[dict[str, Any]]) -> int:
+    return estimate(agent.prompt) + estimate(agent.tools) + estimate(items)
+
+
 def context_tokens(agent: Any) -> int:
     baseline = agent.meta.get("compaction_usage") or {}
     count = baseline.get("count", 0)
@@ -145,7 +149,7 @@ def context_tokens(agent: Any) -> int:
             and baseline.get("request") == fingerprint(
                 [agent.cfg.get("model"), agent.provider.name, agent.prompt, agent.tools])):
         return baseline["tokens"] + estimate(agent.items[count:])
-    return estimate(agent.prompt) + estimate(agent.tools) + estimate(agent.items)
+    return estimate_input(agent, agent.items)
 
 
 def calls_and_results(item: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -170,6 +174,84 @@ def calls_and_results(item: dict[str, Any]) -> tuple[list[str], list[str]]:
 def user_start(item: dict[str, Any]) -> bool:
     return (item.get("role") == "user" and not calls_and_results(item)[1]
             and not text(item.get("content")).startswith(("[harness]", PREFIX)))
+
+
+def native_checkpoint(response: dict[str, Any]) -> dict[str, Any]:
+    # The Responses trigger can produce other output alongside the checkpoint. None of that is a reply or a tool
+    # request for the continuing conversation. Count checkpoints, not output items, as in Codex remote compaction v2.
+    output = response.get("output")
+    if (response.get("status") != "completed" or response.get("refusal") is not None
+            or not isinstance(output, list) or not all(isinstance(item, dict) for item in output)):
+        raise ValueError("no complete encrypted compaction item")
+    checkpoints = [item for item in output if item.get("type") in ("compaction", "compaction_summary")]
+    refused = any(isinstance(part, dict) and part.get("type") == "refusal"
+                  for item in output if item.get("type") == "message" for part in item.get("content") or [])
+    encrypted = checkpoints[0].get("encrypted_content") if len(checkpoints) == 1 else None
+    if refused or not isinstance(encrypted, str) or not encrypted.strip():
+        raise ValueError("no complete encrypted compaction item")
+    return {**checkpoints[0], "type": "compaction"}
+
+
+def checkpoint_tokens(response: dict[str, Any], item: dict[str, Any]) -> int | None:
+    """The output attributable to the encrypted checkpoint, not the size of the resumed request."""
+    usage = response.get("usage") or {}
+    attribution = usage.get("attribution") or {}
+    items = attribution.get("items") if isinstance(attribution, dict) else None
+    key = item.get("id")
+    details = items.get(key) if isinstance(items, dict) and isinstance(key, str) else None
+    tokens = details.get("output_tokens") if isinstance(details, dict) else None
+    if type(tokens) is int and tokens > 0:
+        return tokens
+    # A trigger can also generate text or tool calls that won't be retained. Don't count those as the checkpoint.
+    if len(response["output"]) == 1:
+        tokens = int(usage.get("output_tokens") or 0) - int(
+            (usage.get("output_tokens_details") or {}).get("reasoning_tokens") or 0)
+        if tokens > 0:
+            return tokens
+    return None
+
+
+def native_history(items: list[dict[str, Any]], window: int | None, keep: set[str]) -> list[dict[str, Any]]:
+    # Codex v2 carries user input alongside the checkpoint, newest first within 64k. Keep messages whole and leave
+    # room for the checkpoint and continuation even on small models. View-image results have no user text part.
+    remaining = min(64000, window // 4) if isinstance(window, int) and window > 0 else 64000
+    retained = set()
+    for i in reversed(range(len(items))):
+        item = items[i]
+        if not user_start(item):
+            continue
+        content = item.get("content")
+        if isinstance(content, list) and not any(
+                isinstance(p, dict) and p.get("type") == "input_text" for p in content):
+            continue
+        size = estimate(item)
+        if size > remaining:
+            break
+        remaining -= size
+        retained.add(i)
+
+    # Never fetch discarded output from logs, copy the associated reasoning, or turn a tool result into instructions.
+    # Fail before paying for the summary if the exact pair disappeared or it would displace user input.
+    pending, found = set(), set()
+    for i, item in enumerate(items):
+        key = item.get("call_id")
+        if not isinstance(key, str) or key not in keep:
+            continue
+        if (item.get("type") == "function_call" and item.get("name") == "bash"
+                and key not in pending and key not in found):
+            pending.add(key)
+        elif item.get("type") == "function_call_output" and key in pending:
+            pending.remove(key)
+            found.add(key)
+        else:
+            raise ValueError("expected a unique, complete bash exchange for each --keep")
+        remaining -= estimate(item)
+        if remaining < 0:
+            raise ValueError("selected exchanges exceed the compaction retention budget")
+        retained.add(i)
+    if found != keep:
+        raise ValueError("selected exchange is no longer in the active context")
+    return [items[i] for i in sorted(retained)]
 
 
 def prepare(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, Any] | None:

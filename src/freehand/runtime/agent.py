@@ -36,6 +36,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -55,6 +56,7 @@ try:                                   # imported as freehand.runtime.agent
     from . import providers as _providers
     from . import compaction as _compaction
     from . import progress as _progress
+    from .pylaunch import own_command
     from . import shellenv as _shellenv
     from . import calltrace as _trace
     from . import imagefiles as _images
@@ -64,6 +66,7 @@ except ImportError:                    # run as a script (container mode): its o
     import providers as _providers  # noqa: E402
     import compaction as _compaction  # noqa: E402
     import progress as _progress  # noqa: E402
+    from pylaunch import own_command  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
     import calltrace as _trace  # noqa: E402
     import imagefiles as _images  # noqa: E402
@@ -191,6 +194,11 @@ def base_model(model: Any) -> str:
         if i >= 0:
             return low[i:]
     return max((k for k in PRICING if low.endswith("-" + k)), key=len, default=slug)
+
+FILE_CONTEXT = ("Your editable context is stored in {transcript_path}. The framework writes it after every turn. "
+                "You can edit it to remove, shorten or reorganize anything; if the file changes, your version is what "
+                "gets sent next.")
+FILE_VIEW = "add it as {image_part} to {transcript_path}"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "model": "gpt-6-astra",
@@ -733,7 +741,7 @@ class Agent:
         self.saved_len: int = 0             # number of items in the transcript.json we last wrote
         self.saved_bytes: int = 0           # its size
         self.edited_pending: bool = False   # an edited transcript has not yet been accepted by the API
-        self.context_est: int | None = None # the estimated context after an edit, until a request reports usage
+        self.context_est: int | None = None  # through the latest exchange or edit; never used for billing
         self.notes: list[str] = []          # harness notes queued for the next turn
         self.state_loaded = False           # start() has read the session's transcript and metadata
         self.meta: dict[str, Any] = {
@@ -761,9 +769,13 @@ class Agent:
         self._inbox_lock = threading.Lock()
         self.trace = _trace.Trace(_trace.trace_dir(root))   # what each call sent and got back; out of the model's view
         self._req: int | None = None                    # the request being sent in this attempt (trace number)
+        self._request_id: str | None = None
+        self._compaction_info: dict[str, Any] = {}
         self._summary = ""                              # the reasoning summary part being streamed
         self._compacting = False
         self._summary_request: Any = None
+        self._compact_requests: dict[int, tuple[str, set[str]]] = {}
+        self._view_images: list[dict[str, Any]] = []
         self.request_ends: list[int] = []               # message counts of the last requests (Claude cache points)
         self._last_wire: dict[str, Any] | None = None  # exact cached prefix, only while running tools
         self._cache_t0 = 0.0
@@ -940,9 +952,24 @@ class Agent:
         except FileNotFoundError:
             raw = b"You are a coding agent.\n"
             p.write_bytes(raw)
-        # The prompt names the transcript by its real path, wherever this session lives, and an image in the words of
-        # the API whose format transcript.json is in.
-        self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
+        prompt = raw.decode("utf-8")
+        context, view = FILE_CONTEXT, FILE_VIEW
+        # A resumed session can still have the original file-edit prompt even on the ChatGPT plan.
+        editable = "{context_management}" in prompt or FILE_CONTEXT in prompt
+        self.meta["context_strategy"] = "file_edit" if editable else "custom"
+        if "{context_management}" in prompt and plan_signs(self.cfg):
+            self.meta["context_strategy"] = "native_compaction"
+            cmd = own_command()
+            context = (f"To replace your context with a summary, run `{cmd} compact [INSTRUCTIONS]`. "
+                       "Give the summarizer specific instructions in one quoted argument. "
+                       "You can specify a target summary length; the default is about 4,000 tokens. "
+                       "Compaction bills the full context again as input (cached prefix discounted) "
+                       "and the summary as output. "
+                       "Keep the Bash calls and exact results you still need. "
+                       "Use IDs and inclusive ranges: `--keep 1,5,12-16,21`.")
+            view = f"run `{cmd} view-image PATH`"
+        self.prompt = (prompt.replace("{context_management}", context).replace("{view_image}", view)
+                       .replace("{transcript_path}", str(self.h / "transcript.json"))
                        .replace("{image_part}", self.provider.image_part))
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
@@ -1051,23 +1078,24 @@ class Agent:
             return
         before = self.saved_len
         old = self.items[:before]
-        self.trace.edit(self.meta["turn"], when, old, items)
         self.items = items + tail
         self.transcript_sha = sha(raw)
         self.edited_pending = True
         self.meta["transcript_edits"] += 1
         kept = f"; the {len(tail)} items of the current turn were appended after them" if tail else ""
         self.notes.append(f"[harness] loaded your edited transcript.json ({before} -> {len(items)} items{kept}).")
-        # tokens: the context before the edit (the last request's real input, or the previous edit's estimate when
-        # two edits come before the next request), and an estimate of the edited context until the next request
+        # Scale the saved prefix only. The current exchange, if any, is still in the tail and is counted separately.
         t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
         t1, i0, i1 = estimate_tokens(t0, old, items)
         self.context_est = t1
         # the model viewing images (adding them, as the prompt says to) rather than editing what it has seen
         viewed = viewed_images(old, items) if when != "between turns" else None
-        self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
-                     bytes_before=self.saved_bytes, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
-                     images_before=i0, images_after=i1, viewed=viewed)
+        change = self._context_change("image_edit" if viewed else "transcript_edit")
+        self.trace.edit(self.meta["turn"], when, old, items, **change)
+        self._pending_change(change)
+        self.journal("transcript_edit", **change, when=when, items_before=before, items_after=len(items),
+                     tail=len(tail), bytes_before=self.saved_bytes, bytes_after=len(raw), tokens_before=t0 or None,
+                     tokens_after_est=t1, images_before=i0, images_after=i1, viewed=viewed)
         self.observe("transcript_edit", when=when, before=before, after=len(items), bytes_before=self.saved_bytes,
                      bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1, images_before=i0,
                      images_after=i1, viewed=viewed)
@@ -1101,9 +1129,9 @@ class Agent:
             raise ValueError("expected {\"items\": [ {...}, ... ]}")
         return items
 
-    def _recover_turn(self) -> int:
+    def _recover_counters(self) -> None:
         # A crash can leave an output on disk before the corresponding journal entry or counter update.
-        last = 0
+        last = calls = 0
         for path in self.out_dir.iterdir():
             match = re.fullmatch(r"t([0-9]+)_c[0-9]+\.txt", path.name)
             if match:
@@ -1118,7 +1146,11 @@ class Agent:
                         continue
                     if isinstance(record, dict) and type(record.get("turn")) is int:
                         last = max(last, record["turn"])
-        return last
+                        if type(record.get("bash_id")) is int:
+                            calls = max(calls, record["bash_id"])
+        for key, recovered in (("turn", last), ("tool_calls", calls)):
+            if type(self.meta.get(key)) is not int or self.meta[key] < recovered:
+                self.meta[key] = recovered
 
     def load_state(self) -> bool:
         """Resume after a restart. Returns True when a previous state existed."""
@@ -1126,11 +1158,10 @@ class Agent:
         if not isinstance(meta, dict):
             meta = {}
         self.meta.update(meta)
-        if type(meta.get("turn")) is not int or meta["turn"] < 0:
-            self.meta["turn"] = self._recover_turn()
         self.edited_pending = bool(self.meta.get("transcript_edit_pending"))
         p = self.h / "transcript.json"
         if not p.exists():
+            self._recover_counters()
             return bool(meta)
         raw = p.read_bytes()
         try:
@@ -1141,7 +1172,11 @@ class Agent:
             self.items = self._transcript_items(good.read_bytes())
             self.transcript_sha = ""
         self.saved_len = len(self.items)
-        # A crash can leave the conversation on disk before its counters. Missing spend isn't zero spend.
+        # The transcript can reach disk before its counters. Don't reuse a Bash ID from that exchange.
+        if (self.transcript_sha != meta.get("transcript_sha")
+                or any(type(meta.get(key)) is not int or meta[key] < 0 for key in ("turn", "tool_calls"))):
+            self._recover_counters()
+        # Missing spend isn't zero spend.
         if self.items and "cost_usd" not in meta:
             self.meta["cost_known"] = False
         return bool(meta or self.items)
@@ -1192,7 +1227,7 @@ class Agent:
 
     def _send_once(self, token: str | None, kind: str) -> dict[str, Any]:
         t1 = now()
-        self._req, self._summary = None, ""
+        self._req, self._request_id, self._summary = None, None, ""
         self._pending_summaries = []
         self._response_started = False
         self._last_transport = "http"
@@ -1205,7 +1240,7 @@ class Agent:
             raise
         out["_latency_s"] = now() - t1
         self._outcome(True, latency_s=round(out["_latency_s"], 3), status=out.get("status"),
-                      output=out.get("output"), usage=out.get("usage"),
+                      output=out.get("output"), usage=out.get("usage"), **_trace.transformations(out),
                       **{k: out[k] for k in ("incomplete_details", "refusal", "stop_reason") if out.get(k)})
         for summary in self._pending_summaries:
             self.journal("reasoning", text=summary)
@@ -1402,11 +1437,22 @@ class Agent:
     def sending(self, body: dict[str, Any], key: str, cache_points: list[int] | None = None) -> None:
         """Called by the provider with the request exactly as it is about to go out; `key` names its item list, and
         `cache_points` the items sent with a prompt-cache breakpoint on their last block (Claude)."""
-        self._req = self.trace.request(body, key, self.meta["turn"], cache_points)
+        self._request_id = uuid.uuid4().hex
+        self._req = self.trace.request(body, key, self.meta["turn"], cache_points, **self._request_labels())
+
+    def _request_labels(self) -> dict[str, Any]:
+        labels = {"request_id": self._request_id, "provider": self.provider.name,
+                  "reasoning_effort": self.cfg.get("reasoning_effort"),
+                  "context_strategy": self.meta.get("context_strategy")}
+        if self._compacting:
+            labels.update(purpose="compaction", **self._compaction_info)
+        elif self.meta.get("pending_context_changes"):
+            labels["after_changes"] = self.meta["pending_context_changes"]
+        return labels
 
     def _outcome(self, ok: bool, **fields: Any) -> None:
         if self._req is not None:
-            self.trace.response(self._req, ok, **fields)
+            self.trace.response(self._req, ok, request_id=self._request_id, transport=self._last_transport, **fields)
 
     def _rates(self, inp: int) -> dict[str, Any]:
         model = str(self.cfg.get("model"))
@@ -1453,16 +1499,26 @@ class Agent:
                          cache_write_tokens=written, output_tokens=out, cost_usd=round(cost, 6) if has_cost else None)
             return
         m["model_calls"] += 1
-        context = resp.get("_provider_context_tokens") if self.cfg.get("provider") == _providers.COPILOT else None
-        m["last_context_tokens"] = context if type(context) is int and context > 0 else inp
-        self.context_est = None
         m["model_latency_s"] = round(m["model_latency_s"] + float(resp.get("_latency_s") or 0), 1)
         self.journal("model_call", request=self._req, model=resp.get("model"), request_model=priced,
-                     **({"purpose": "compaction"} if self._compacting else {}),
+                     **self._request_labels(),
                      status=resp.get("status"), input_tokens=inp, cached_tokens=cached,
                      cache_write_tokens=written,
                      output_tokens=out, reasoning_tokens=reasoning, cost_usd=round(cost, 6) if has_cost else None,
                      latency_s=round(float(resp.get("_latency_s") or 0), 1), incomplete=resp.get("incomplete_details"))
+
+        if transformations := _trace.transformations(resp):
+            self.journal("input_transformations", request=self._req, request_id=self._request_id,
+                         entries=transformations["input_transformations"])
+        # A summary call pays for its own input, not the context that will replace it.
+        if not self._compacting:
+            context = resp.get("_provider_context_tokens") if self.cfg.get("provider") == _providers.COPILOT else None
+            m["last_context_tokens"] = context if type(context) is int and context > 0 else inp
+            self.context_est = None
+            self.meta["last_conversation_request_id"] = self._request_id
+            if compacted := self.meta.pop("pending_compaction", None):
+                # The encrypted replacement can't be measured locally. Wait for usage on the continuation.
+                self.observe("compaction", **compacted, tokens_after=inp or None)
 
     def _budget_stop(self) -> str | None:
         limit = self.cfg.get("max_cost_usd")
@@ -1476,9 +1532,19 @@ class Agent:
             return f"max_cost_usd={limit} reached"
         return None
 
+    def _context_change(self, method: str, **fields: Any) -> dict[str, Any]:
+        return {"change_id": uuid.uuid4().hex, "method": method, "context_strategy": self.meta.get("context_strategy"),
+                "previous_request_id": self.meta.get("last_conversation_request_id"),
+                "previous_input_tokens": self.meta.get("last_context_tokens") or None, **fields}
+
+    def _pending_change(self, change: dict[str, Any]) -> None:
+        # Only the next accepted conversation request measures the new context. A summary or retry doesn't.
+        self.meta.setdefault("pending_context_changes", []).append(change["change_id"])
+
     def compaction_event(self, kind: str, **fields: Any) -> None:
-        self.journal(kind, **fields)
-        self.observe(kind, **fields)
+        info = {**self._compaction_info, **fields}
+        self.journal(kind, **info)
+        self.observe(kind, **info)
 
     def compact_context(self, *, force: bool = False) -> bool:
         opts = _compaction.settings(self.cfg)
@@ -1493,10 +1559,10 @@ class Agent:
             return False
         self._check_cancel()
         original, original_cfg = self.items, self.cfg
-        last_context, context_est = self.meta["last_context_tokens"], self.context_est
         original_sha = self.transcript_sha
         reason = "overflow" if force else "threshold" if opts["enabled"] else "fallback"
-        self.observe("compaction_start", tokens_before=before, reason=reason)
+        self._compaction_info = self._context_change("rolling_summary", reason=reason)
+        self.compaction_event("compaction_start", tokens_before=before)
         summary = ""
         try:
             self._compacting = True
@@ -1529,7 +1595,6 @@ class Agent:
                                "parallel_tool_calls": True, "request_extra": extra}
                 resp = self.call_model()
                 self.account(resp)
-                self.meta["last_context_tokens"], self.context_est = last_context, context_est
                 _, calls, reply = self.provider.digest(resp, False)
                 if (resp.get("status") != "completed" or calls or not reply.strip()
                         or resp.get("refusal") or resp.get("stop_reason") == "refusal"
@@ -1539,7 +1604,8 @@ class Agent:
                     raise ValueError("the summary was empty, incomplete, refused, or contained tool calls")
                 parts.append(("## Current Task (Early Messages)\n" if split else "") + reply.strip())
             summary = "\n\n".join(parts)
-        except Cancelled:
+        except (Cancelled, KeyboardInterrupt):
+            self.journal("compaction_cancelled", **self._compaction_info)
             raise
         except (ModelError, _auth.NeedLogin, ValueError, OSError) as exc:
             # Keep the error out of model context; the person's original history remains authoritative.
@@ -1549,37 +1615,95 @@ class Agent:
         finally:
             self._compacting = False
             self._summary_request = None
-            self.meta["last_context_tokens"], self.context_est = last_context, context_est
             self.save_meta()
         self._check_cancel()
         kept = prepared["kept"]
         if self.provider.name == _providers.ANTHROPIC:
-            # Thinking is bound to the old prefix. Strip it only on copies: the archive and rollback need the original.
+            # Thinking is bound to the old prefix. Strip it only on copies: rollback needs the original.
             kept = [item.copy() for item in kept]
             self.provider.strip_reasoning(kept)
         replacement = [self.provider.user([{"type": "input_text", "text":
                                            _compaction.PREFIX + summary + _compaction.SUFFIX}]), *kept]
+        estimate = _compaction.estimate_input(self, replacement)
+        if self.cfg.get("status_line", True):
+            replacement.append(self.provider.note(f"[harness] Context compacted ({self._context_report(estimate)})."))
         if not summary or _compaction.estimate(replacement) >= _compaction.estimate(original):
             self.compaction_event("compaction_failed", error="the summary would not reduce the context")
             return False
+        return self._replace_context(original_sha, replacement, before, estimate, fallback=not opts["enabled"])
+
+    def compact_chatgpt(self, input_end: int, calls: list[dict[str, Any]]) -> bool:
+        # The last request wins, but none of the commands requesting compaction belong in the continuation.
+        instructions, keep = self._compact_requests[max(self._compact_requests)]
+        before = self.context_est or _compaction.context_tokens(self)
+        original_sha = self.transcript_sha
+        self._compaction_info = self._context_change("native_compaction", reason="manual", guided=bool(instructions))
+        self.compaction_event("compaction_start", tokens_before=before)
+        try:
+            if self.edited_pending:
+                raise ValueError("the transcript changed during the tool exchange; kept the edit")
+            # The summary extends the previous model input, not the exchange that requested it.
+            history = self.items[:input_end]
+            retained = _compaction.native_history(history, self.cfg.get("context_window"), keep)
+            self._compaction_info.update(retained_calls=len(keep),
+                                         retained_users=sum(item.get("role") == "user" for item in retained))
+            self._compacting = True
+            request = self._summary_request = _compaction.SummaryRequest(self)
+            request.cfg["mid_turn_steering"] = "off"
+            request.prompt = self.prompt
+            request.tools = self.tools
+            request.items = history
+            if instructions:
+                request.items.append(self.provider.note(instructions))
+            request.items.append({"type": "compaction_trigger"})
+            resp = self.call_model()
+            self.account(resp)
+            item = _compaction.native_checkpoint(resp)
+        except (Cancelled, KeyboardInterrupt):
+            self.journal("compaction_cancelled", **self._compaction_info)
+            raise
+        except (ModelError, _auth.NeedLogin, ValueError, OSError) as exc:
+            error = self.failure_text(exc) if isinstance(exc, ModelError) else str(exc)
+            self.compaction_event("compaction_failed", error=error)
+            self.append_note("[harness] Compaction failed; the original context was kept.")
+            return False
+        finally:
+            self._compacting = False
+            self._summary_request = None
+            self.save_meta()
+        self._check_cancel()
+        # Neither the model nor the summarizer has seen sibling results or newly viewed images yet.
+        # Keep those exchanges and any steered user messages after the checkpoint, in their original order.
+        siblings = {call["call_id"] for k, call in enumerate(calls, 1) if k not in self._compact_requests}
+        pending = [it for it in self.items[input_end:] if it.get("role") == "user" or
+                   (it.get("type") in ("function_call", "function_call_output") and it.get("call_id") in siblings)]
+        checkpoint = _compaction.checkpoint_tokens(resp, item)
+        estimate = _compaction.estimate_input(self, retained + pending) + checkpoint if checkpoint is not None else None
+        size = f" ({self._context_report(estimate)})" if self.cfg.get("status_line", True) else ""
+        resume = self.provider.note(f"[harness] Context compacted{size}. Continue with the next unfinished action.")
+        return self._replace_context(original_sha, [*retained, item, *pending, resume], before, estimate)
+
+    def _replace_context(self, original_sha: str, replacement: list[dict[str, Any]], before: int,
+                         estimate: int | None, *, fallback: bool = False) -> bool:
+        original = self.items
         # A concurrent transcript edit must win over the summary of the old version.
         self.load_transcript_if_edited()
         if self.transcript_sha != original_sha:
             self.compaction_event("compaction_failed", error="the transcript changed while summarizing; kept the edit")
             return False
-        archive = self.out_dir / f"compaction-{self.meta['turn']:04d}-{uuid.uuid4().hex[:8]}.json"
-        write_json(archive, {"items": original})
-        self.trace.edit(self.meta["turn"], "compaction", original, replacement)
+        self.trace.edit(self.meta["turn"], "compaction", original, replacement, **self._compaction_info)
+        self._pending_change(self._compaction_info)
         self.items = replacement
         self.request_ends = []
         self.meta.pop("compaction_usage", None)
-        self.context_est = _compaction.context_tokens(self)
+        self.context_est = estimate
         self.edited_pending = True
+        compacted = {**self._compaction_info, "tokens_before": before, "estimated_tokens_after": self.context_est,
+                     "old_items": len(original), "new_items": len(replacement), "fallback": fallback}
+        self.meta["pending_compaction"] = compacted
         self.save_transcript()
         self.save_meta()
-        self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
-                              old_items=len(original), new_items=len(replacement), archive=str(archive),
-                              reason=reason, fallback=not opts["enabled"])
+        self.journal("compaction", **compacted)
         return True
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
@@ -1610,7 +1734,13 @@ class Agent:
                 return f"bash: blocked by hook: {blocked}"
         t1 = now()
         shell = shutil.which("bash") or shutil.which("sh") or "bash"
-        with open(outfile, "wb") as f:
+        # A private directory per command prevents stale requests after cancellation or a crash.
+        env.pop("FREEHAND_CONTEXT_DIR", None)
+        channel = (tempfile.TemporaryDirectory(dir=self.state_dir) if self.meta["auth"] == "chatgpt"
+                   else contextlib.nullcontext())
+        with open(outfile, "wb") as f, channel as folder:
+            if folder:
+                env["FREEHAND_CONTEXT_DIR"] = folder
             f.write(f"$ {cmd}\n".encode())
             f.flush()
             argv = [shell, "-lc", cmd]
@@ -1644,6 +1774,16 @@ class Agent:
             finally:
                 with self._cancel_lock:
                     self._proc = None
+            if folder and not killed:
+                compact = Path(folder) / "compact"
+                if compact.is_file():
+                    keep = Path(folder) / "keep"
+                    ids = set(keep.read_text(encoding="utf-8").splitlines()) if keep.is_file() else set()
+                    self._compact_requests[k] = compact.read_text(encoding="utf-8"), ids
+                images = Path(folder) / "images"
+                if images.is_file():
+                    for line in images.read_text(encoding="utf-8").splitlines():
+                        self._view_images.append({"type": "input_image", "image_url": json.loads(line)})
         self._check_cancel()                   # cancel() killed it: the turn ends, the output is not shown to the model
         dur = now() - t1
         if self.post_bash_hook:
@@ -1756,14 +1896,35 @@ class Agent:
                 fcntl.flock(f, fcntl.LOCK_UN)
 
     # ---- loop ----------------------------------------------------------------------------------------------------------- #
+    def _response_tokens(self, resp: dict[str, Any], items: list[dict[str, Any]]) -> int:
+        # Responses replays encrypted reasoning. Its size isn't recoverable from the visible text or ciphertext.
+        usage = resp.get("usage") or {}
+        tokens = int(usage.get("output_tokens") or 0)
+        if self.provider.name == _providers.RESPONSES and tokens:
+            if not any(item.get("type") == "reasoning" for item in items):
+                tokens -= int((usage.get("output_tokens_details") or {}).get("reasoning_tokens") or 0)
+            if tokens > 0:
+                return tokens
+        return _compaction.estimate(items)
+
+    def _context_report(self, estimate: int | None, measured: int | None = None) -> str:
+        limit = self.cfg.get("context_window")
+        window = f" / {int(limit):,}" if limit else ""
+        if measured:
+            report = f"last request context {measured:,}{window} tokens"
+            if estimate is not None:
+                report += f" | estimated now {estimate:,} tokens"
+            return report
+        if estimate is not None:
+            return f"estimated context {estimate:,}{window} tokens"
+        return "context not yet measured" + (f", window {int(limit):,} tokens" if limit else "")
+
     def status_line(self) -> str:
         m = self.meta
         cost = f" | ${m['cost_usd']:.2f}" if m.get("cost_known", True) else ""
-        window = f" / {int(self.cfg['context_window']):,}" if self.cfg.get("context_window") else ""
-        used = m["last_context_tokens"]
-        if self.cfg.get("provider") == _providers.COPILOT and self.context_est is not None:
-            used = self.context_est
-        return (f"[harness] turn {m['turn']} | context {used:,}{window} tokens | total in {m['input_tokens']:,} "
+        measured = None if m.get("pending_compaction") else m["last_context_tokens"]
+        context = self._context_report(self.context_est, measured)
+        return (f"[harness] turn {m['turn']} | {context} | total in {m['input_tokens']:,} "
                 f"(cached {m['cached_tokens']:,}) out {m['output_tokens']:,}{cost} | "
                 f"{(now() - m['t0']) / 60:.1f} min elapsed")
 
@@ -1866,10 +2027,31 @@ class Agent:
         self.save_transcript()
         self.save_meta()
 
+    def _record_revert(self, exc: ModelError, **fields: Any) -> None:
+        self.meta.pop("pending_compaction", None)
+        changes = self.meta.pop("pending_context_changes", [])
+        if fields.get("reason") == "compaction" and len(changes) > 1:
+            # The rollback restored earlier edits that were still waiting for acceptance.
+            self.meta["pending_context_changes"], changes = changes[:-1], changes[-1:]
+        self.journal("transcript_revert", request_id=self._request_id, changes=changes, error=exc.body[:1500], **fields)
+        self.trace.note(self._req, "transcript_revert", request_id=self._request_id, changes=changes, **fields)
+
     def run_turn(self, interactive: bool = False) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
+        started, status = now(), "error"
+        try:
+            status, reply = self._run_turn(interactive)
+            return status, reply
+        except (Cancelled, KeyboardInterrupt):
+            status = "interrupted"
+            raise
+        finally:
+            self.journal("turn_result", status=status, elapsed_s=round(now() - started, 3),
+                         context_strategy=self.meta.get("context_strategy"))
+
+    def _run_turn(self, interactive: bool) -> tuple[str, str]:
         # A session can move between an interactive interface and a headless script.
         self._interactive = interactive
         # Keep session-wide turn numbers while giving each run its own loop budget.
@@ -1913,6 +2095,7 @@ class Agent:
                     self.journal("progress_reminder", count=progress.sent)
                     self.save_transcript()
             self.observe("model_call", turn=m["turn"])
+            input_end = len(self.items)
             checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
             try:
                 resp = self.call_model()
@@ -1931,7 +2114,7 @@ class Agent:
                     # Retrying the restored, over-threshold history would pay for the same summary again.
                     self.items, self.edited_pending = rollback
                     self.context_est = _compaction.context_tokens(self)
-                    self.journal("transcript_revert", reason="compaction", error=exc.body[:1500])
+                    self._record_revert(exc, reason="compaction")
                     self.save_transcript()
                     self.save_meta()
                     return "error", ("The service rejected the compacted conversation. Restored the original and "
@@ -1942,7 +2125,7 @@ class Agent:
                     reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
                     self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
                                      f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
-                    self.journal("transcript_revert", error=exc.body[:1500])
+                    self._record_revert(exc)
                     self.edited_pending = False
                     self.save_transcript()
                     self.save_meta()
@@ -1991,6 +2174,7 @@ class Agent:
             if resp.get("_steered"):
                 self.steered(list(resp["_steered"]))
             self.account(resp)
+            self.meta.pop("pending_context_changes", None)
             rollback = None
             if checkpoint is not None:
                 self.meta["compaction_usage"] = {**checkpoint, "tokens": m["last_context_tokens"]}
@@ -2019,14 +2203,14 @@ class Agent:
             empty_replies = 0
             if progress is not None:
                 progress.observe(reply)
-            response_start = len(self.items)
             self.items.extend(new_items)
+            results_start = len(self.items)
             if resp.get("status") == "incomplete":
                 self.notes.append(f"[harness] the model response was cut off: {json.dumps(resp.get('incomplete_details'))}")
             if reply:
                 self.journal("assistant", text=reply)
-            if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
-                self.journal("input_transformations", entries=resp["input_transformations"])
+            self._compact_requests.clear()
+            self._view_images = []
             for k, call in enumerate(calls, 1):
                 self._check_cancel()
                 name = call.get("name")
@@ -2037,7 +2221,9 @@ class Agent:
                 else:
                     result = call.get("invalid") or invalid_arguments(name, args)
                 m["tool_calls"] += 1
-                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
+                bash_id = m["tool_calls"] if name == "bash" and m["auth"] == "chatgpt" else None
+                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False),
+                             call_id=call.get("call_id"), index=k, **({"bash_id": bash_id} if bash_id else {}))
                 # output: where a bash command's output is being written, for a display to show it as it comes
                 self.observe("tool_start", name=name, args=args,
                              output=str(self.out_path(k)) if name == "bash" and result is None else None)
@@ -2052,18 +2238,34 @@ class Agent:
                     except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         self.journal("tool_error", tool=name, error=result[:3000])
-                self.items.append(self.provider.tool_result(call.get("call_id"), result))
+                # A retained result travels without its turn's status line. Keep its address on the result itself.
+                shown = f"{result} [bash {bash_id}]" if bash_id else result
+                self.items.append(self.provider.tool_result(call.get("call_id"), shown))
                 self.observe("tool_end", name=name, args=args, result=result)
-            # The next disposable session imports the new tool output too. Keep this estimate out of billing.
-            if calls and self.cfg.get("provider") == _providers.COPILOT:
-                self.context_est = m["last_context_tokens"] + _compaction.estimate(self.items[response_start:])
+            if self._view_images:
+                self.items.append(self.provider.user(self._view_images))
+                change = self._context_change("append_image", images=len(self._view_images))
+                self._pending_change(change)
+                self.journal("image_append", **change)
+                self.trace.note(self._req, "image_append", **change)
+            results = _compaction.estimate(self.items[results_start:])
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
+            base = self.context_est if self.context_est is not None else m["last_context_tokens"]
+            notes = _compaction.estimate(self.notes)
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
+            if base:
+                self.context_est = base + self._response_tokens(resp, new_items) + results + notes
+            elif not any(item.get("type") == "compaction" for item in self.items):
+                self.context_est = _compaction.context_tokens(self)
             if self.cfg.get("status_line", True):
                 self.append_note(self.status_line())
             self.save_transcript()
             self.save_meta()
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
+            if self._compact_requests and not self._budget_stop():
+                before = self.items, self.edited_pending
+                if self.compact_chatgpt(input_end, calls):
+                    rollback = before
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
                 return ("replied" if interactive else "done"), reply

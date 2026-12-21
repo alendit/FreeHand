@@ -24,6 +24,7 @@ except ImportError:
 from freehand import modelmetadata, safepath
 from freehand.runtime import auth, imagefiles, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
+from freehand.runtime.pylaunch import own_command
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -1111,18 +1112,3 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
     if names:
         parts.append(mcp.note(names, own_command() + " mcp"))
     return "<context>\n" + "\n".join(parts) + "\n</context>\n\n"
-
-
-def own_command() -> str:
-    """How a command the model runs reaches this Freehand: `freehand` when that name on PATH is this installation,
-    else this interpreter (a source checkout, or a PATH without the installation's directory). The desktop app's
-    bundled CLI is the program itself, not a Python that takes `-m`."""
-    import shlex
-    import shutil
-    import sys
-    found = shutil.which("freehand")
-    if found and Path(found).resolve().parent == Path(sys.executable).parent:
-        return "freehand"
-    if getattr(sys, "frozen", False):
-        return shlex.quote(sys.executable)
-    return f"{shlex.quote(sys.executable)} -m freehand"

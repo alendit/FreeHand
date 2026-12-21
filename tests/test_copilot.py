@@ -710,5 +710,5 @@ def test_copilot_status_includes_new_tool_output_without_billing_it(tmp_path, mo
     agent = Agent(h)
     assert agent.run() == 0
     status = seen[1][-1]["content"]
-    assert "context 151," in status and "/ 200,000 tokens" in status
-    assert agent.meta["input_tokens"] == 60
+    assert "last request context 150,000 / 200,000 tokens | estimated now 151," in status
+    assert agent.meta["last_context_tokens"] == 150000 and agent.meta["input_tokens"] == 60

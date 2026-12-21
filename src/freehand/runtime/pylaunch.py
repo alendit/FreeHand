@@ -9,7 +9,10 @@ copied on its own into task containers.
 from __future__ import annotations
 
 import os
+import shlex
+import shutil
 import sys
+from pathlib import Path
 
 # `import sys` and `import runpy` resolve to the interpreter's own modules: sys is built in, and the working directory
 # has been taken off sys.path before runpy is looked up.
@@ -37,3 +40,15 @@ def child_env(env: dict[str, str] | None = None) -> dict[str, str]:
         else:
             out.pop("PYTHONPATH")
     return out
+
+
+def own_command() -> str:
+    """How a command the model runs reaches this Freehand: `freehand` when that name on PATH is this installation,
+    else this interpreter (a source checkout, or a PATH without the installation's directory). The desktop app's
+    bundled CLI is the program itself, not a Python that takes `-m`."""
+    found = shutil.which("freehand")
+    if found and Path(found).resolve().parent == Path(sys.executable).parent:
+        return "freehand"
+    if getattr(sys, "frozen", False):
+        return shlex.quote(sys.executable)
+    return f"{shlex.quote(sys.executable)} -m freehand"

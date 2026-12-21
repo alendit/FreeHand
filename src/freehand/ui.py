@@ -120,8 +120,13 @@ def compaction_note(data: dict[str, Any]) -> str:
     if data.get("error"):
         return "Context compaction skipped: " + str(data["error"])
     head = "Context nearly full, compacted as a fallback" if data.get("fallback") else "Context compacted"
-    return (f"{head}: {int(data.get('tokens_before') or 0):,} → "
-            f"~{int(data.get('estimated_tokens_after') or 0):,} tokens; original transcript archived")
+    if data.get("method") == "native_compaction":
+        head = "The model compacted its context"
+    before, after = data.get("previous_input_tokens"), data.get("tokens_after")
+    if not after:
+        return head
+    prior = f"{before:,} → " if before else ""
+    return f"{head} · {prior}{after:,} tokens"
 
 
 def past_tense(title: str) -> str:
@@ -1359,7 +1364,7 @@ class Interactive:
             self._said, self._said_at = "", len(self.agent.items)
         elif kind == "stream" and data.get("event") == "response.output_text.delta":
             self._said += (data.get("data") or {}).get("delta", "")
-        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
+        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction_failed"):
             self._said = ""                               # the call streams the whole reply again
         with self.hold_lock:
             if kind == "transcript_edit" and self.held is None and self.context_edited(data):
@@ -3349,7 +3354,7 @@ class JsonEvents:
         pass
 
 
-JSON_SCHEMA = 1          # of the events `-p --json` prints; raised when an event changes its meaning or loses a field
+JSON_SCHEMA = 2          # of the events `-p --json` prints; raised when an event changes its meaning or loses a field
 
 
 def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, message: str | None = None,

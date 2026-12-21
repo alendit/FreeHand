@@ -137,6 +137,7 @@ def timeline(d: Path, events: Iterable[dict[str, Any]] | None = None, first: int
 
 def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     pending: dict[str, Any] | None = None
+    compactions: dict[str, dict[str, Any]] = {}
     # Only old, clipped entries need a (potentially large) transcript to recover the missing text.
     known = None
     for ev in events:
@@ -182,8 +183,11 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
                    "after": ev.get("items_after"), "tokens_before": ev.get("tokens_before"),
                    "tokens_after_est": ev.get("tokens_after_est"), "images_before": ev.get("images_before"),
                    "images_after": ev.get("images_after"), "viewed": ev.get("viewed")}
+        elif kind == "compaction" and ev.get("change_id"):
+            # Match live progress: a rejected replacement never gets a successful continuation.
+            compactions[ev["change_id"]] = ev
         elif kind in ("compaction", "compaction_failed"):
-            yield {"kind": kind, **{k: ev.get(k) for k in ("tokens_before", "estimated_tokens_after", "error", "archive")}}
+            yield {"kind": kind, "fallback": ev.get("fallback"), "error": ev.get("error")}
         elif kind == "interrupt":
             yield {"kind": "interrupt", "ts": ev.get("ts")}
         elif kind == "reasoning":
@@ -198,6 +202,9 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
             yield {"kind": "turn_end", "status": ev.get("status"), "summary": ev.get("summary", ""),
                    "ts": ev.get("ts")}
         elif kind == "model_call":
+            for change in ev.get("after_changes", []):
+                if compacted := compactions.pop(change, None):
+                    yield {**compacted, "tokens_after": ev.get("input_tokens") or None}
             yield {"kind": "step", **{k: ev.get(k) for k in ("model", "input_tokens", "cached_tokens", "output_tokens")}}
     if pending:
         yield pending

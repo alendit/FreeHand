@@ -786,6 +786,11 @@ def cmd_trace(args: argparse.Namespace) -> int:
     if not r.requests:
         print(f"{d.name} has no call trace: sessions record one from this version of Freehand on.", file=sys.stderr)
         return 1
+    if args.compactions:
+        from freehand import compaction_report, export
+        for line in compaction_report.report(r, export.journal(d)):
+            print(line)
+        return 0
     if args.request is not None:
         if args.request not in r.requests:
             print(f"No request {args.request}; this session has 1 to {max(r.requests)}.", file=sys.stderr)
@@ -839,6 +844,69 @@ def cmd_skills(args: argparse.Namespace) -> int:
             print(f"  {d}")
     if not trusted:
         print("This folder is not trusted, so its own skills are left out.")
+    return 0
+
+
+def _keep_calls(selections: list[str], refs: dict[str, str]) -> set[str]:
+    import re
+
+    keep = set()
+    for selection in selections:
+        for part in selection.split(","):
+            ref = part.strip()
+            span = re.fullmatch(r"([1-9][0-9]*)-([1-9][0-9]*)", ref)
+            if span:
+                first, last = map(int, span.groups())
+                if first > last:
+                    raise ValueError(f"descending --keep range {ref}; use ascending Bash IDs")
+                # Resolve lazily so even an enormous range stops at the first missing ID.
+                keys = map(str, range(first, last + 1))
+            else:
+                keys = (ref,)
+            for key in keys:
+                if key not in refs:
+                    raise ValueError(f"unknown --keep {key!r}; use Bash IDs, e.g. --keep 1,5,12-16,21")
+                keep.add(refs[key])
+    return keep
+
+
+def cmd_context(args: argparse.Namespace) -> int:
+    folder = os.environ.get("FREEHAND_CONTEXT_DIR")
+    if not folder:
+        print(f"Run freehand {args.command} from bash in a ChatGPT session.", file=sys.stderr)
+        return 2
+    try:
+        if args.command == "compact":
+            keep = set()
+            if args.keep:
+                from freehand import export, session
+                from freehand.runtime import compaction
+                # The journal supplies addresses only. The runtime checks the active transcript again after all
+                # sibling commands have finished, since one of them may have changed it.
+                if not os.environ.get("FREEHAND_SESSION"):
+                    raise ValueError("--keep requires an active session")
+                root = Path(os.environ["FREEHAND_SESSION"])
+                refs = {}
+                for e in export.journal(root):
+                    if e.get("kind") != "tool_call" or e.get("tool") != "bash" or not e.get("call_id"):
+                        continue
+                    if e.get("bash_id"):
+                        refs[str(e["bash_id"])] = e["call_id"]
+                    if e.get("index"):  # Older results already in context have only a turn-relative address.
+                        refs[f"{e['turn']}:{e['index']}"] = e["call_id"]
+                keep = _keep_calls(args.keep, refs)
+                config = json.loads((root / "config.json").read_text(encoding="utf-8"))
+                compaction.native_history(session._transcript_items(root), config.get("context_window"), keep)
+            (Path(folder) / "keep").write_text("\n".join(keep), encoding="utf-8")
+            (Path(folder) / "compact").write_text(args.instructions, encoding="utf-8")
+            print("Summary requested after this tool exchange.")
+        else:
+            with (Path(folder) / "images").open("a", encoding="utf-8") as f:
+                for path in args.paths:
+                    f.write(json.dumps(str(Path(path).expanduser().resolve())) + "\n")
+    except (OSError, ValueError) as exc:
+        print(exc, file=sys.stderr)
+        return 1
     return 0
 
 
@@ -1293,11 +1361,22 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_sessions)
     p = sub.add_parser("trace", help="what each model call of a session was sent and got back")
     p.add_argument("id", nargs="?", help="session ID (a unique prefix; default: the latest session here)")
-    p.add_argument("--request", type=int, help="print request N exactly as it was sent (JSON)")
-    p.add_argument("--verify", action="store_true", help="rebuild every request and check it against its hash")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--request", type=int, help="print request N exactly as it was sent (JSON)")
+    mode.add_argument("--verify", action="store_true", help="rebuild every request and check it against its hash")
+    mode.add_argument("--compactions", action="store_true", help="show summary costs and recovery after 5 and 10 turns")
     p.add_argument("-o", "--output", help="--request: write to this file instead of stdout")
     p.set_defaults(func=cmd_trace)
     sub.add_parser("skills", help="list the skills a session here is told about").set_defaults(func=cmd_skills)
+    p = sub.add_parser("compact", help="in a ChatGPT session's bash: replace the current context with a summary")
+    p.add_argument("instructions", nargs="?", default="", metavar="INSTRUCTIONS",
+                   help="what to keep or omit in this summary only")
+    p.add_argument("--keep", action="append", metavar="IDS",
+                   help="retain Bash calls and results by ID or inclusive range, e.g. --keep 1,5,12-16,21 (repeatable)")
+    p.set_defaults(func=cmd_context)
+    p = sub.add_parser("view-image", help="in a ChatGPT session's bash: view local images on the next turn")
+    p.add_argument("paths", nargs="+", metavar="PATH")
+    p.set_defaults(func=cmd_context)
     p = sub.add_parser("mcp", help="MCP servers: list, add, remove; `tools` and `call` reach one from a command")
     p.set_defaults(func=cmd_mcp)
     m = p.add_subparsers(dest="action")

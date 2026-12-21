@@ -298,7 +298,7 @@ def test_the_json_stream_opens_with_the_session_and_closes_with_the_result(tmp_p
         second = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     finally:
         srv.close()
-    assert first[0]["type"] == "session" and first[0]["schema"] == 1 and first[0]["resumed"] is False
+    assert first[0]["type"] == "session" and first[0]["schema"] == 2 and first[0]["resumed"] is False
     assert [e["type"] for e in first if e["type"] in ("tool_start", "tool_end")] == ["tool_start", "tool_end"]
     assert first[-1]["type"] == "result" and first[-1]["status"] == "done" and first[-1]["summary"] == "said hi"
     assert second[0]["id"] == first[0]["id"] and second[0]["resumed"] is True

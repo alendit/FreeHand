@@ -311,8 +311,7 @@ a sole oversized message or history with no safe removable prefix can still over
 compacted history as invalid, Freehand restores the pre-compaction conversation and stops the turn rather than
 paying to summarize it again.
 
-Before replacement, the entire original transcript is archived under
-`<session>/log/outputs/compaction-*.json`. Conversation history in the interface is retained. The model's active
+The journal and call trace retain the history without a separate pre-compaction transcript file. The model's active
 `transcript.json` becomes a summary user message followed by the recent native messages, and the model can still
 edit it. Setting `enabled` back to `false` stops future automatic summaries; it does not undo past ones.
 
